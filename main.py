@@ -1,0 +1,217 @@
+import argparse
+import csv
+from dataclasses import dataclass
+import json
+import sys
+import time
+from typing import Any
+
+import serial
+from serial.tools import list_ports
+
+STLINK_VID = 0x0483
+
+
+def pick_serial_port(cli_port: str | None) -> str:
+    """Return CLI port if provided, auto-pick single ST-Link VCP, or ask user."""
+    if cli_port:
+        return cli_port
+
+    ports = list(list_ports.comports())
+    if not ports:
+        raise RuntimeError("Brak dostępnych portów COM. Podłącz płytkę NUCLEO.")
+
+    st_ports = [p for p in ports if p.vid == STLINK_VID]
+    if len(st_ports) == 1:
+        print(f"Wykryto ST-Link: {st_ports[0].device} ({st_ports[0].description})")
+        return st_ports[0].device
+
+    print("Dostępne porty COM:")
+    for idx, p in enumerate(ports, start=1):
+        tag = " [ST-Link]" if p.vid == STLINK_VID else ""
+        print(f"  {idx}) {p.device} - {p.description}{tag}")
+
+    choice = int(input("Wybierz numer portu: ").strip())
+    return ports[choice - 1].device
+
+
+class Stm32Client:
+    """Line-oriented UART client speaking CMD -> @JSON protocol."""
+
+    def __init__(self, port: str, baud: int = 115200) -> None:
+        self.port = port
+        self.baud = baud
+        self.ser: serial.Serial | None = None
+
+    def __enter__(self) -> "Stm32Client":
+        self.ser = serial.Serial(self.port, baudrate=self.baud, timeout=0.25)
+        time.sleep(0.1)
+        self.ser.reset_input_buffer()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.ser is not None and self.ser.is_open:
+            self.ser.close()
+
+    def send_command(
+        self,
+        cmd: str,
+        timeout_s: float = 10.0,
+        show_logs: bool = True,
+    ) -> dict[str, Any]:
+        """Send one ASCII command line and wait for its @JSON response frame."""
+        if self.ser is None or not self.ser.is_open:
+            raise RuntimeError("Port szeregowy nie jest otwarty.")
+
+        expected_cmd = cmd.strip().split()[0].lower()
+        self.ser.reset_input_buffer()
+        self.ser.write((cmd.strip() + "\n").encode("ascii"))
+        self.ser.flush()
+
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            raw = self.ser.readline()
+            if not raw:
+                continue
+
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+
+            if line.startswith("@"):
+                try:
+                    msg = json.loads(line[1:])
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(f"Uszkodzony JSON z MCU: {line}") from exc
+
+                if msg.get("cmd") == expected_cmd or msg.get("status") == "err":
+                    return msg
+
+                if show_logs:
+                    print(f"[MCU-ASYNC] {line}")
+            elif show_logs:
+                print(f"[MCU] {line}")
+
+        raise TimeoutError(f"Brak odpowiedzi '@JSON' dla '{cmd}' w {timeout_s:.1f}s.")
+
+
+@dataclass
+class BenchMetrics:
+    cpb: float
+    throughput_kbs: float
+    speedup_vs_sw: float | None = None
+
+
+def calc_metrics(res: dict[str, Any], sysclk_hz: int = 96_000_000) -> BenchMetrics:
+    """Compute cycles/byte and KiB/s from MCU benchmark response."""
+    size = int(res["size"])
+    avg_cyc = float(res["avg_cyc"])
+    avg_us = float(res["avg_us"])
+
+    if size == 0:
+        return BenchMetrics(cpb=0.0, throughput_kbs=0.0)
+
+    # Jeśli operacja trwała < 1 us, wylicz czas z DWT zamiast dzielić przez 0
+    sec = (avg_us / 1_000_000.0) if avg_us > 0 else (avg_cyc / float(sysclk_hz))
+    cpb = avg_cyc / size
+    kbs = (size / 1024.0) / sec
+    return BenchMetrics(cpb=cpb, throughput_kbs=kbs)
+
+
+DEFAULT_SIZES = [16, 64, 256, 1024, 4096, 16384, 65536]
+
+
+def run_sweep(client: Stm32Client, algo: str, direction: str, iters: int) -> None:
+    """Benchmark SW and HW across payload sizes, print table, optionally save CSV."""
+    rows: list[dict[str, Any]] = []
+    print(f"\n=== SWEEP {algo} ({direction}, iters={iters}) ===")
+    print(f"{'Size [B]':>8} | {'SW avg [cyc]':>12} | {'HW avg [cyc]':>12} | {'SW KB/s':>9} | {'HW KB/s':>9} | {'Speedup':>7}")
+    print("-" * 74)
+
+    for sz in DEFAULT_SIZES:
+        # Dla 64KB w SW jedna iteracja trwa ~0.25s -> dajemy bezpieczny timeout
+        timeout_s = max(15.0, iters * 0.6 + 5.0)
+        r_sw = client.send_command(f"BENCH {algo} SW {direction} {sz} {iters}", timeout_s=timeout_s, show_logs=False)
+        if r_sw.get("status") != "ok":
+            print(f"Błąd SW dla size={sz}: {r_sw}")
+            return
+
+        r_hw = client.send_command(f"BENCH {algo} HW {direction} {sz} {iters}", timeout_s=timeout_s, show_logs=False)
+        if r_hw.get("status") != "ok":
+            print(f"Błąd HW dla size={sz}: {r_hw}")
+            return
+
+        m_sw = calc_metrics(r_sw)
+        m_hw = calc_metrics(r_hw)
+        speedup = r_sw["avg_cyc"] / r_hw["avg_cyc"]
+
+        print(
+            f"{sz:>8} | {r_sw['avg_cyc']:>12} | {r_hw['avg_cyc']:>12} | "
+            f"{m_sw.throughput_kbs:>9.1f} | {m_hw.throughput_kbs:>9.1f} | {speedup:>6.2f}x"
+        )
+
+        rows.append({"algo": algo, "mode": "SW", "dir": direction, **r_sw, "cpb": round(m_sw.cpb, 3), "kbs": round(m_sw.throughput_kbs, 2)})
+        rows.append({"algo": algo, "mode": "HW", "dir": direction, **r_hw, "cpb": round(m_hw.cpb, 3), "kbs": round(m_hw.throughput_kbs, 2)})
+
+    save = input("\nZapisać wyniki do CSV? [t/N]: ").strip().lower()
+    if save == "t" and rows:
+        filename = f"bench_{algo.lower()}_{direction.lower()}.csv"
+        with open(filename, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"Zapisano: {filename}")
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="STM32 Crypto Benchmark CLI")
+    parser.add_argument("--port", help="Port COM np. COM5")
+    parser.add_argument("--baud", type=int, default=115200)
+    args = parser.parse_args()
+
+    try:
+        port = pick_serial_port(args.port)
+        with Stm32Client(port, args.baud) as client:
+            while True:
+                print("\n--- STM32 Crypto Benchmark ---")
+                print("1) Ping STM32")
+                print("2) Uruchom testy (TEST ALL)")
+                print("3) Pojedynczy benchmark")
+                print("4) Seria rozmiarów (SW vs HW sweep)")
+                print("0) Wyjście")
+                cmd_choice = input("Wybór: ").strip()
+
+                if cmd_choice == "0":
+                    break
+                elif cmd_choice == "1":
+                    print(client.send_command("PING", timeout_s=2.0))
+                elif cmd_choice == "2":
+                    res = client.send_command("TEST ALL", timeout_s=20.0, show_logs=True)
+                    print("Wynik testów:", res)
+                elif cmd_choice == "3":
+                    algo = input("Algorytm [AES128_GCM/AES256_GCM]: ").strip().upper() or "AES128_GCM"
+                    mode = input("Tryb [SW/HW]: ").strip().upper() or "HW"
+                    direction = input("Kierunek [ENC/DEC]: ").strip().upper() or "ENC"
+                    sz = int(input("Rozmiar [0..65536]: ").strip() or "4096")
+                    iters = int(input("Iteracje [np. 20]: ").strip() or "20")
+                    res = client.send_command(f"BENCH {algo} {mode} {direction} {sz} {iters}", timeout_s=30.0)
+                    if res.get("status") == "ok":
+                        m = calc_metrics(res)
+                        print(f"OK: avg={res['avg_cyc']} cyc ({res['avg_us']} us), {m.cpb:.2f} cyc/B, {m.throughput_kbs:.1f} KB/s")
+                    else:
+                        print("Błąd:", res)
+                elif cmd_choice == "4":
+                    algo = input("Algorytm [AES128_GCM/AES256_GCM]: ").strip().upper() or "AES128_GCM"
+                    direction = input("Kierunek [ENC/DEC]: ").strip().upper() or "ENC"
+                    iters = int(input("Iteracje na rozmiar [np. 10]: ").strip() or "10")
+                    run_sweep(client, algo, direction, iters)
+                else:
+                    print("Nieznana opcja.")
+    except (RuntimeError, TimeoutError, ValueError, serial.SerialException) as exc:
+        print(f"Błąd: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
