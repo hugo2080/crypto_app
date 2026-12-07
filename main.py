@@ -124,6 +124,28 @@ DEFAULT_ITERS = 100
 MAX_ITERS = 512
 
 
+def build_sweep_row(
+    algo: str,
+    mode: str,
+    direction: str,
+    res: dict[str, Any],
+    metrics: BenchMetrics,
+) -> dict[str, Any]:
+    """Flatten one MCU benchmark JSON response into a CSV row with unscaled stddev fields."""
+    std_cyc = res.get("std_cyc_x100", 0) / 100.0
+    std_us = res.get("std_us_x100", 0) / 100.0
+    return {
+        "algo": algo,
+        "mode": mode,
+        "dir": direction,
+        **res,
+        "std_cyc": round(std_cyc, 2),
+        "std_us": round(std_us, 2),
+        "cpb": round(metrics.cpb, 3),
+        "kbs": round(metrics.throughput_kbs, 2),
+    }
+
+
 def run_sweep(
     client: Stm32Client,
     algo: str,
@@ -135,8 +157,11 @@ def run_sweep(
     """Benchmark SW and HW across payload sizes, print table, optionally save CSV."""
     rows: list[dict[str, Any]] = []
     print(f"\n=== SWEEP {algo} ({direction}, iters={iters}) ===")
-    print(f"{'Size [B]':>8} | {'SW avg [cyc]':>12} | {'HW avg [cyc]':>12} | {'SW KB/s':>9} | {'HW KB/s':>9} | {'Speedup':>7}")
-    print("-" * 74)
+    print(
+        f"{'Size [B]':>8} | {'SW avg±std [cyc]':>17} | {'SW med [cyc]':>12} | "
+        f"{'HW avg±std [cyc]':>16} | {'HW med [cyc]':>12} | {'SW KB/s':>9} | {'HW KB/s':>9} | {'Speedup':>7}"
+    )
+    print("-" * 111)
 
     for sz in sizes:
         # Dla 64KB w SW jedna iteracja trwa ~0.25s -> dajemy bezpieczny timeout
@@ -155,13 +180,21 @@ def run_sweep(
         m_hw = calc_metrics(r_hw, sysclk_hz=sysclk_hz)
         speedup = (r_sw["avg_cyc"] / r_hw["avg_cyc"]) if r_hw["avg_cyc"] > 0 else 0.0
 
+        sw_std = r_sw.get("std_cyc_x100", 0) / 100.0
+        hw_std = r_hw.get("std_cyc_x100", 0) / 100.0
+        sw_med = r_sw.get("med_cyc", r_sw["avg_cyc"])
+        hw_med = r_hw.get("med_cyc", r_hw["avg_cyc"])
+        sw_str = f"{r_sw['avg_cyc']}±{sw_std:.2f}"
+        hw_str = f"{r_hw['avg_cyc']}±{hw_std:.2f}"
+
         print(
-            f"{sz:>8} | {r_sw['avg_cyc']:>12} | {r_hw['avg_cyc']:>12} | "
+            f"{sz:>8} | {sw_str:>17} | {sw_med:>12} | "
+            f"{hw_str:>16} | {hw_med:>12} | "
             f"{m_sw.throughput_kbs:>9.1f} | {m_hw.throughput_kbs:>9.1f} | {speedup:>6.2f}x"
         )
 
-        rows.append({"algo": algo, "mode": "SW", "dir": direction, **r_sw, "cpb": round(m_sw.cpb, 3), "kbs": round(m_sw.throughput_kbs, 2)})
-        rows.append({"algo": algo, "mode": "HW", "dir": direction, **r_hw, "cpb": round(m_hw.cpb, 3), "kbs": round(m_hw.throughput_kbs, 2)})
+        rows.append(build_sweep_row(algo, "SW", direction, r_sw, m_sw))
+        rows.append(build_sweep_row(algo, "HW", direction, r_hw, m_hw))
 
     save = input("\nZapisać wyniki do CSV? [t/N]: ").strip().lower()
     if save == "t" and rows:
@@ -258,9 +291,15 @@ def main() -> int:
                     if res.get("status") == "ok":
                         m = calc_metrics(res)
                         ovh = res.get("ovh_cyc", 0)
+                        med_cyc = res.get("med_cyc", res["avg_cyc"])
+                        std_cyc = res.get("std_cyc_x100", 0) / 100.0
+                        med_us = res.get("med_us", res["avg_us"])
+                        std_us = res.get("std_us_x100", 0) / 100.0
                         print(
-                            f"OK: min/avg/max={res['min_cyc']}/{res['avg_cyc']}/{res['max_cyc']} cyc "
-                            f"(ovh={ovh}, {res['avg_us']} us), {m.cpb:.2f} cyc/B, {m.throughput_kbs:.1f} KB/s"
+                            f"OK: min/med/avg/max={res['min_cyc']}/{med_cyc}/{res['avg_cyc']}/{res['max_cyc']} cyc "
+                            f"(std={std_cyc:.2f}, ovh={ovh}), "
+                            f"{res['avg_us']} us (med={med_us}, std={std_us:.2f}), "
+                            f"{m.cpb:.2f} cyc/B, {m.throughput_kbs:.1f} KB/s"
                         )
                     else:
                         print("Błąd:", res)
