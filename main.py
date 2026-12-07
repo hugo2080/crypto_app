@@ -4,12 +4,15 @@ from dataclasses import dataclass
 import json
 import sys
 import time
+import zlib
 from typing import Any
 
 import serial
 from serial.tools import list_ports
 
 STLINK_VID = 0x0483
+CRC32_HEX_LEN = 8
+HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
 def pick_serial_port(cli_port: str | None) -> str:
@@ -36,7 +39,7 @@ def pick_serial_port(cli_port: str | None) -> str:
 
 
 class Stm32Client:
-    """Line-oriented UART client speaking CMD -> @JSON protocol."""
+    """Line-oriented UART client speaking CMD|CRC32 -> @JSON|CRC32 protocol."""
 
     def __init__(self, port: str, baud: int = 115200) -> None:
         self.port = port
@@ -63,9 +66,9 @@ class Stm32Client:
         if self.ser is None or not self.ser.is_open:
             raise RuntimeError("Port szeregowy nie jest otwarty.")
 
-        expected_cmd = cmd.strip().split()[0].lower()
+        frame, expected_cmd = pack_command(cmd)
         self.ser.reset_input_buffer()
-        self.ser.write((cmd.strip() + "\n").encode("ascii"))
+        self.ser.write(frame)
         self.ser.flush()
 
         deadline = time.monotonic() + timeout_s
@@ -79,10 +82,7 @@ class Stm32Client:
                 continue
 
             if line.startswith("@"):
-                try:
-                    msg = json.loads(line[1:])
-                except json.JSONDecodeError as exc:
-                    raise RuntimeError(f"Uszkodzony JSON z MCU: {line}") from exc
+                msg = unpack_response(line)
 
                 if msg.get("cmd") == expected_cmd or msg.get("status") == "err":
                     return msg
@@ -171,6 +171,53 @@ def run_sweep(
             writer.writeheader()
             writer.writerows(rows)
         print(f"Zapisano: {filename}")
+
+
+def pack_command(cmd: str) -> tuple[bytes, str]:
+    """Trim command, extract expected_cmd token, and append IEEE CRC-32 trailer."""
+    clean_cmd = cmd.strip()
+    if not clean_cmd:
+        raise ValueError("Komenda nie może być pusta.")
+    if "\n" in clean_cmd or "\r" in clean_cmd:
+        raise ValueError("Komenda UART musi mieścić się w jednej linii.")
+
+    # Resolve expected_cmd before appending '|<CRC>' because single-word commands have no spaces.
+    expected_cmd = clean_cmd.split()[0].lower()
+    crc = zlib.crc32(clean_cmd.encode("ascii")) & 0xFFFFFFFF
+    frame = f"{clean_cmd}|{crc:08X}\n".encode("ascii")
+    return frame, expected_cmd
+
+
+def unpack_response(line: str) -> dict[str, Any]:
+    """Strip '@', verify trailing '|<CRC32_HEX8>', and parse the JSON payload."""
+    if not line.startswith("@"):
+        raise ValueError(f"Oczekiwano ramki z prefiksem '@': {line!r}")
+
+    body = line[1:]
+    # Split from the right so any '|' inside error/log strings does not break framing.
+    parts = body.rsplit("|", 1)
+    if len(parts) != 2:
+        raise RuntimeError(f"Brak separatora CRC '|' w odpowiedzi (sprawdź wgrany firmware): {line!r}")
+
+    json_str, crc_hex = parts
+
+    # Check raw hex digits explicitly so int(..., 16) cannot accept '+', '-', '_', or spaces.
+    if len(crc_hex) != CRC32_HEX_LEN or any(ch not in HEX_DIGITS for ch in crc_hex):
+        raise RuntimeError(f"Nieprawidłowy format CRC (oczekiwano 8 znaków HEX): {crc_hex!r}")
+
+    received_crc = int(crc_hex, 16)
+    calculated_crc = zlib.crc32(json_str.encode("utf-8")) & 0xFFFFFFFF
+    if calculated_crc != received_crc:
+        raise RuntimeError(
+            f"Błąd sumy kontrolnej CRC! Oczekiwano {calculated_crc:08X}, otrzymano {received_crc:08X}"
+        )
+
+    # Parse JSON only after frame checksum integrity is confirmed.
+    try:
+        return json.loads(json_str)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Uszkodzony JSON z MCU: {line}") from exc
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="STM32 Crypto Benchmark CLI")
