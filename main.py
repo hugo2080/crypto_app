@@ -118,17 +118,27 @@ def calc_metrics(res: dict[str, Any], sysclk_hz: int = 96_000_000) -> BenchMetri
     return BenchMetrics(cpb=cpb, throughput_kbs=kbs)
 
 
-DEFAULT_SIZES = [16, 64, 256, 1024, 4096, 16384, 65536]
+GUIDELINE_SIZES = [16, 64, 256, 1024, 4096]
+EXTENDED_SIZES = [16, 64, 256, 1024, 4096, 16384, 65536]
+DEFAULT_ITERS = 100
+MAX_ITERS = 512
 
 
-def run_sweep(client: Stm32Client, algo: str, direction: str, iters: int) -> None:
+def run_sweep(
+    client: Stm32Client,
+    algo: str,
+    direction: str,
+    iters: int,
+    sizes: list[int],
+    sysclk_hz: int = 96_000_000,
+) -> None:
     """Benchmark SW and HW across payload sizes, print table, optionally save CSV."""
     rows: list[dict[str, Any]] = []
     print(f"\n=== SWEEP {algo} ({direction}, iters={iters}) ===")
     print(f"{'Size [B]':>8} | {'SW avg [cyc]':>12} | {'HW avg [cyc]':>12} | {'SW KB/s':>9} | {'HW KB/s':>9} | {'Speedup':>7}")
     print("-" * 74)
 
-    for sz in DEFAULT_SIZES:
+    for sz in sizes:
         # Dla 64KB w SW jedna iteracja trwa ~0.25s -> dajemy bezpieczny timeout
         timeout_s = max(15.0, iters * 0.6 + 5.0)
         r_sw = client.send_command(f"BENCH {algo} SW {direction} {sz} {iters}", timeout_s=timeout_s, show_logs=False)
@@ -141,9 +151,9 @@ def run_sweep(client: Stm32Client, algo: str, direction: str, iters: int) -> Non
             print(f"Błąd HW dla size={sz}: {r_hw}")
             return
 
-        m_sw = calc_metrics(r_sw)
-        m_hw = calc_metrics(r_hw)
-        speedup = r_sw["avg_cyc"] / r_hw["avg_cyc"]
+        m_sw = calc_metrics(r_sw, sysclk_hz=sysclk_hz)
+        m_hw = calc_metrics(r_hw, sysclk_hz=sysclk_hz)
+        speedup = (r_sw["avg_cyc"] / r_hw["avg_cyc"]) if r_hw["avg_cyc"] > 0 else 0.0
 
         print(
             f"{sz:>8} | {r_sw['avg_cyc']:>12} | {r_hw['avg_cyc']:>12} | "
@@ -192,18 +202,31 @@ def main() -> int:
                     mode = input("Tryb [SW/HW]: ").strip().upper() or "HW"
                     direction = input("Kierunek [ENC/DEC]: ").strip().upper() or "ENC"
                     sz = int(input("Rozmiar [0..65536]: ").strip() or "4096")
-                    iters = int(input("Iteracje [np. 20]: ").strip() or "20")
-                    res = client.send_command(f"BENCH {algo} {mode} {direction} {sz} {iters}", timeout_s=30.0)
+                    iters = int(input(f"Iteracje [1..{MAX_ITERS}, domyślnie {DEFAULT_ITERS}]: ").strip() or str(DEFAULT_ITERS))
+                    if not 1 <= iters <= MAX_ITERS:
+                        print(f"Błąd: liczba iteracji musi mieścić się w zakresie 1..{MAX_ITERS}.")
+                        continue
+                    timeout_s = max(15.0, iters * 0.6 + 5.0)
+                    res = client.send_command(f"BENCH {algo} {mode} {direction} {sz} {iters}", timeout_s=timeout_s)
                     if res.get("status") == "ok":
                         m = calc_metrics(res)
-                        print(f"OK: avg={res['avg_cyc']} cyc ({res['avg_us']} us), {m.cpb:.2f} cyc/B, {m.throughput_kbs:.1f} KB/s")
+                        ovh = res.get("ovh_cyc", 0)
+                        print(
+                            f"OK: min/avg/max={res['min_cyc']}/{res['avg_cyc']}/{res['max_cyc']} cyc "
+                            f"(ovh={ovh}, {res['avg_us']} us), {m.cpb:.2f} cyc/B, {m.throughput_kbs:.1f} KB/s"
+                        )
                     else:
                         print("Błąd:", res)
                 elif cmd_choice == "4":
                     algo = input("Algorytm [AES128_GCM/AES256_GCM]: ").strip().upper() or "AES128_GCM"
                     direction = input("Kierunek [ENC/DEC]: ").strip().upper() or "ENC"
-                    iters = int(input("Iteracje na rozmiar [np. 10]: ").strip() or "10")
-                    run_sweep(client, algo, direction, iters)
+                    profile = input("Zestaw [1=16..4096 B, 2=16..65536 B, domyślnie 1]: ").strip() or "1"
+                    sizes = EXTENDED_SIZES if profile == "2" else GUIDELINE_SIZES
+                    iters = int(input(f"Iteracje na rozmiar [1..{MAX_ITERS}, domyślnie {DEFAULT_ITERS}]: ").strip() or str(DEFAULT_ITERS))
+                    if not 1 <= iters <= MAX_ITERS:
+                        print(f"Błąd: liczba iteracji musi mieścić się w zakresie 1..{MAX_ITERS}.")
+                        continue
+                    run_sweep(client, algo, direction, iters, sizes)
                 else:
                     print("Nieznana opcja.")
     except (RuntimeError, TimeoutError, ValueError, serial.SerialException) as exc:
