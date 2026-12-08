@@ -123,6 +123,31 @@ EXTENDED_SIZES = [16, 64, 256, 1024, 4096, 16384, 65536]
 DEFAULT_ITERS = 100
 MAX_ITERS = 512
 
+SUPPORTED_ALGOS: dict[str, tuple[str, ...]] = {
+    "AES128_GCM": ("SW", "HW"),
+    "AES256_GCM": ("SW", "HW"),
+    "CHACHA20_POLY1305": ("SW",),
+}
+
+
+def measure_one(
+    client: Stm32Client,
+    algo: str,
+    mode: str,
+    direction: str,
+    size: int,
+    iters: int,
+    sysclk_hz: int = 96_000_000,
+) -> tuple[dict[str, Any], BenchMetrics] | None:
+    """Run one remote BENCH command and return parsed JSON + derived metrics, or None on error."""
+    # Dla 64KB w SW jedna iteracja trwa ~0.25s -> dajemy bezpieczny timeout
+    timeout_s = max(15.0, iters * 0.6 + 5.0)
+    res = client.send_command(f"BENCH {algo} {mode} {direction} {size} {iters}", timeout_s=timeout_s, show_logs=False)
+    if res.get("status") != "ok":
+        print(f"Błąd {algo} {mode} dla size={size}: {res}")
+        return None
+    return res, calc_metrics(res, sysclk_hz=sysclk_hz)
+
 
 def build_sweep_row(
     algo: str,
@@ -146,6 +171,19 @@ def build_sweep_row(
     }
 
 
+def save_rows_csv(default_filename: str, rows: list[dict[str, Any]]) -> None:
+    """Prompt user and write accumulated benchmark rows to a CSV file."""
+    if not rows:
+        return
+    save = input("\nZapisać wyniki do CSV? [t/N]: ").strip().lower()
+    if save == "t":
+        with open(default_filename, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"Zapisano: {default_filename}")
+
+
 def run_sweep(
     client: Stm32Client,
     algo: str,
@@ -154,56 +192,94 @@ def run_sweep(
     sizes: list[int],
     sysclk_hz: int = 96_000_000,
 ) -> None:
-    """Benchmark SW and HW across payload sizes, print table, optionally save CSV."""
+    """Benchmark available modes (SW/HW) across payload sizes, print table, optionally save CSV."""
     rows: list[dict[str, Any]] = []
+    modes = SUPPORTED_ALGOS.get(algo, ("SW", "HW"))
+    has_hw = "HW" in modes
+
     print(f"\n=== SWEEP {algo} ({direction}, iters={iters}) ===")
-    print(
-        f"{'Size [B]':>8} | {'SW avg±std [cyc]':>17} | {'SW med [cyc]':>12} | "
-        f"{'HW avg±std [cyc]':>16} | {'HW med [cyc]':>12} | {'SW KB/s':>9} | {'HW KB/s':>9} | {'Speedup':>7}"
-    )
-    print("-" * 111)
+    if has_hw:
+        print(
+            f"{'Size [B]':>8} | {'SW avg±std [cyc]':>17} | {'SW med [cyc]':>12} | "
+            f"{'HW avg±std [cyc]':>16} | {'HW med [cyc]':>12} | {'SW KB/s':>9} | {'HW KB/s':>9} | {'Speedup':>7}"
+        )
+        print("-" * 111)
+    else:
+        print(
+            f"{'Size [B]':>8} | {'SW avg±std [cyc]':>17} | {'SW med [cyc]':>12} | "
+            f"{'SW cyc/B':>9} | {'SW KB/s':>9}"
+        )
+        print("-" * 67)
 
     for sz in sizes:
-        # Dla 64KB w SW jedna iteracja trwa ~0.25s -> dajemy bezpieczny timeout
-        timeout_s = max(15.0, iters * 0.6 + 5.0)
-        r_sw = client.send_command(f"BENCH {algo} SW {direction} {sz} {iters}", timeout_s=timeout_s, show_logs=False)
-        if r_sw.get("status") != "ok":
-            print(f"Błąd SW dla size={sz}: {r_sw}")
+        sw_pair = measure_one(client, algo, "SW", direction, sz, iters, sysclk_hz=sysclk_hz)
+        if sw_pair is None:
             return
-
-        r_hw = client.send_command(f"BENCH {algo} HW {direction} {sz} {iters}", timeout_s=timeout_s, show_logs=False)
-        if r_hw.get("status") != "ok":
-            print(f"Błąd HW dla size={sz}: {r_hw}")
-            return
-
-        m_sw = calc_metrics(r_sw, sysclk_hz=sysclk_hz)
-        m_hw = calc_metrics(r_hw, sysclk_hz=sysclk_hz)
-        speedup = (r_sw["avg_cyc"] / r_hw["avg_cyc"]) if r_hw["avg_cyc"] > 0 else 0.0
+        r_sw, m_sw = sw_pair
 
         sw_std = r_sw.get("std_cyc_x100", 0) / 100.0
-        hw_std = r_hw.get("std_cyc_x100", 0) / 100.0
         sw_med = r_sw.get("med_cyc", r_sw["avg_cyc"])
-        hw_med = r_hw.get("med_cyc", r_hw["avg_cyc"])
         sw_str = f"{r_sw['avg_cyc']}±{sw_std:.2f}"
-        hw_str = f"{r_hw['avg_cyc']}±{hw_std:.2f}"
-
-        print(
-            f"{sz:>8} | {sw_str:>17} | {sw_med:>12} | "
-            f"{hw_str:>16} | {hw_med:>12} | "
-            f"{m_sw.throughput_kbs:>9.1f} | {m_hw.throughput_kbs:>9.1f} | {speedup:>6.2f}x"
-        )
-
         rows.append(build_sweep_row(algo, "SW", direction, r_sw, m_sw))
-        rows.append(build_sweep_row(algo, "HW", direction, r_hw, m_hw))
 
-    save = input("\nZapisać wyniki do CSV? [t/N]: ").strip().lower()
-    if save == "t" and rows:
-        filename = f"bench_{algo.lower()}_{direction.lower()}.csv"
-        with open(filename, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(rows)
-        print(f"Zapisano: {filename}")
+        if has_hw:
+            hw_pair = measure_one(client, algo, "HW", direction, sz, iters, sysclk_hz=sysclk_hz)
+            if hw_pair is None:
+                return
+            r_hw, m_hw = hw_pair
+
+            speedup = (r_sw["avg_cyc"] / r_hw["avg_cyc"]) if r_hw["avg_cyc"] > 0 else 0.0
+            hw_std = r_hw.get("std_cyc_x100", 0) / 100.0
+            hw_med = r_hw.get("med_cyc", r_hw["avg_cyc"])
+            hw_str = f"{r_hw['avg_cyc']}±{hw_std:.2f}"
+
+            print(
+                f"{sz:>8} | {sw_str:>17} | {sw_med:>12} | "
+                f"{hw_str:>16} | {hw_med:>12} | "
+                f"{m_sw.throughput_kbs:>9.1f} | {m_hw.throughput_kbs:>9.1f} | {speedup:>6.2f}x"
+            )
+            rows.append(build_sweep_row(algo, "HW", direction, r_hw, m_hw))
+        else:
+            print(
+                f"{sz:>8} | {sw_str:>17} | {sw_med:>12} | "
+                f"{m_sw.cpb:>9.2f} | {m_sw.throughput_kbs:>9.1f}"
+            )
+
+    save_rows_csv(f"bench_{algo.lower()}_{direction.lower()}.csv", rows)
+
+
+def run_compare_sweep(
+    client: Stm32Client,
+    direction: str,
+    iters: int,
+    sizes: list[int],
+    sysclk_hz: int = 96_000_000,
+) -> None:
+    """Compare AES128-GCM (SW/HW), AES256-GCM (SW/HW), and ChaCha20-Poly1305 (SW) into one CSV."""
+    rows: list[dict[str, Any]] = []
+    targets = [(algo, mode) for algo, modes in SUPPORTED_ALGOS.items() for mode in modes]
+
+    print(f"\n=== PORÓWNANIE AEAD ({direction}, iters={iters}) ===")
+    print(f"{'Size [B]':>8} | {'Algorytm + Tryb':>22} | {'avg±std [cyc]':>17} | {'med [cyc]':>11} | {'cyc/B':>8} | {'KB/s':>9}")
+    print("-" * 89)
+
+    for sz in sizes:
+        for algo, mode in targets:
+            pair = measure_one(client, algo, mode, direction, sz, iters, sysclk_hz=sysclk_hz)
+            if pair is None:
+                return
+            res, m = pair
+            std_cyc = res.get("std_cyc_x100", 0) / 100.0
+            med_cyc = res.get("med_cyc", res["avg_cyc"])
+            avg_str = f"{res['avg_cyc']}±{std_cyc:.2f}"
+            label = f"{algo} {mode}"
+            print(
+                f"{sz:>8} | {label:>22} | {avg_str:>17} | {med_cyc:>11} | {m.cpb:>8.2f} | {m.throughput_kbs:>9.1f}"
+            )
+            rows.append(build_sweep_row(algo, mode, direction, res, m))
+        print("-" * 89)
+
+    save_rows_csv(f"bench_compare_{direction.lower()}.csv", rows)
 
 
 def pack_command(cmd: str) -> tuple[bytes, str]:
@@ -266,7 +342,8 @@ def main() -> int:
                 print("1) Ping STM32")
                 print("2) Uruchom testy (TEST ALL)")
                 print("3) Pojedynczy benchmark")
-                print("4) Seria rozmiarów (SW vs HW sweep)")
+                print("4) Seria rozmiarów (wybrany algorytm)")
+                print("5) Porównanie wszystkich algorytmów (AES128/AES256/ChaCha20)")
                 print("0) Wyjście")
                 cmd_choice = input("Wybór: ").strip()
 
@@ -278,8 +355,10 @@ def main() -> int:
                     res = client.send_command("TEST ALL", timeout_s=20.0, show_logs=True)
                     print("Wynik testów:", res)
                 elif cmd_choice == "3":
-                    algo = input("Algorytm [AES128_GCM/AES256_GCM]: ").strip().upper() or "AES128_GCM"
-                    mode = input("Tryb [SW/HW]: ").strip().upper() or "HW"
+                    algo = input("Algorytm [AES128_GCM/AES256_GCM/CHACHA20_POLY1305]: ").strip().upper() or "AES128_GCM"
+                    allowed_modes = SUPPORTED_ALGOS.get(algo, ("SW", "HW"))
+                    default_mode = allowed_modes[-1]
+                    mode = input(f"Tryb [{'/'.join(allowed_modes)}, domyślnie {default_mode}]: ").strip().upper() or default_mode
                     direction = input("Kierunek [ENC/DEC]: ").strip().upper() or "ENC"
                     sz = int(input("Rozmiar [0..65536]: ").strip() or "4096")
                     iters = int(input(f"Iteracje [1..{MAX_ITERS}, domyślnie {DEFAULT_ITERS}]: ").strip() or str(DEFAULT_ITERS))
@@ -304,7 +383,7 @@ def main() -> int:
                     else:
                         print("Błąd:", res)
                 elif cmd_choice == "4":
-                    algo = input("Algorytm [AES128_GCM/AES256_GCM]: ").strip().upper() or "AES128_GCM"
+                    algo = input("Algorytm [AES128_GCM/AES256_GCM/CHACHA20_POLY1305]: ").strip().upper() or "AES128_GCM"
                     direction = input("Kierunek [ENC/DEC]: ").strip().upper() or "ENC"
                     profile = input("Zestaw [1=16..4096 B, 2=16..65536 B, domyślnie 1]: ").strip() or "1"
                     sizes = EXTENDED_SIZES if profile == "2" else GUIDELINE_SIZES
@@ -313,6 +392,15 @@ def main() -> int:
                         print(f"Błąd: liczba iteracji musi mieścić się w zakresie 1..{MAX_ITERS}.")
                         continue
                     run_sweep(client, algo, direction, iters, sizes)
+                elif cmd_choice == "5":
+                    direction = input("Kierunek [ENC/DEC]: ").strip().upper() or "ENC"
+                    profile = input("Zestaw [1=16..4096 B, 2=16..65536 B, domyślnie 1]: ").strip() or "1"
+                    sizes = EXTENDED_SIZES if profile == "2" else GUIDELINE_SIZES
+                    iters = int(input(f"Iteracje na rozmiar [1..{MAX_ITERS}, domyślnie {DEFAULT_ITERS}]: ").strip() or str(DEFAULT_ITERS))
+                    if not 1 <= iters <= MAX_ITERS:
+                        print(f"Błąd: liczba iteracji musi mieścić się w zakresie 1..{MAX_ITERS}.")
+                        continue
+                    run_compare_sweep(client, direction, iters, sizes)
                 else:
                     print("Nieznana opcja.")
     except (RuntimeError, TimeoutError, ValueError, serial.SerialException) as exc:
