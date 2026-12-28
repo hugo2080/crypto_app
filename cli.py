@@ -11,6 +11,7 @@ from crypto_core import (
     GUIDELINE_SIZES,
     MAX_ITERS,
     SUPPORTED_ALGOS,
+    McuInfo,
     Stm32Client,
     SweepPoint,
     calc_metrics,
@@ -74,20 +75,27 @@ def prompt_save_csv(default_filename: str, points: list[SweepPoint]) -> None:
         print(f"Zapisano: {out_path}")
 
 
-def cli_run_sweep(client: Stm32Client, algo: str, direction: str, iters: int, sizes: list[int]) -> None:
+def cli_run_sweep(
+    client: Stm32Client,
+    algo: str,
+    direction: str,
+    iters: int,
+    sizes: list[int],
+    mcu_info: McuInfo | None = None,
+) -> None:
     """Run one-algorithm sweep via crypto_core and render formatted console table."""
     has_hw = "HW" in SUPPORTED_ALGOS.get(algo, ("SW", "HW"))
     print(f"\n=== SWEEP {algo} ({direction}, iters={iters}) ===")
     if has_hw:
         print(
             f"{'Size [B]':>8} | {'SW avg±std [cyc]':>17} | {'SW med [cyc]':>12} | "
-            f"{'HW avg±std [cyc]':>16} | {'HW med [cyc]':>12} | {'SW KB/s':>9} | {'HW KB/s':>9} | {'Speedup':>7}"
+            f"{'HW avg±std [cyc]':>16} | {'HW med [cyc]':>12} | {'SW KiB/s':>9} | {'HW KiB/s':>9} | {'Speedup':>7}"
         )
         print("-" * 111)
     else:
         print(
             f"{'Size [B]':>8} | {'SW avg±std [cyc]':>17} | {'SW med [cyc]':>12} | "
-            f"{'SW cyc/B':>9} | {'SW KB/s':>9}"
+            f"{'SW cyc/B':>9} | {'SW KiB/s':>9}"
         )
         print("-" * 67)
 
@@ -122,16 +130,24 @@ def cli_run_sweep(client: Stm32Client, algo: str, direction: str, iters: int, si
             f"{sw_pt.metrics.throughput_kbs:>9.1f} | {pt.metrics.throughput_kbs:>9.1f} | {speedup:>6.2f}x"
         )
 
-    points = run_sweep(client, algo, direction, iters, sizes, on_point=on_point)
+    points = run_sweep(
+        client, algo, direction, iters, sizes, mcu_info=mcu_info, on_point=on_point
+    )
     prompt_save_csv(f"bench_{algo.lower()}_{direction.lower()}.csv", points)
 
 
-def cli_run_compare(client: Stm32Client, direction: str, iters: int, sizes: list[int]) -> None:
+def cli_run_compare(
+    client: Stm32Client,
+    direction: str,
+    iters: int,
+    sizes: list[int],
+    mcu_info: McuInfo | None = None,
+) -> None:
     """Run all supported AEAD benchmarks via crypto_core and render comparison table."""
     print(f"\n=== PORÓWNANIE AEAD ({direction}, iters={iters}) ===")
     print(
         f"{'Size [B]':>8} | {'Algorytm + Tryb':>22} | {'avg±std [cyc]':>17} | "
-        f"{'med [cyc]':>11} | {'cyc/B':>8} | {'KB/s':>9}"
+        f"{'med [cyc]':>11} | {'cyc/B':>8} | {'KiB/s':>9}"
     )
     print("-" * 89)
 
@@ -150,7 +166,9 @@ def cli_run_compare(client: Stm32Client, direction: str, iters: int, sizes: list
         if step % targets_per_size == 0:
             print("-" * 89)
 
-    points = run_compare_sweep(client, direction, iters, sizes, on_point=on_point)
+    points = run_compare_sweep(
+        client, direction, iters, sizes, mcu_info=mcu_info, on_point=on_point
+    )
     prompt_save_csv(f"bench_compare_{direction.lower()}.csv", points)
 
 
@@ -164,6 +182,18 @@ def main() -> int:
     try:
         port = pick_serial_port(args.port)
         with Stm32Client(port, args.baud) as client:
+            mcu_info: McuInfo | None = None
+
+            def ensure_mcu_info() -> McuInfo:
+                nonlocal mcu_info
+                if mcu_info is None:
+                    ping_res = client.ping()
+                    if ping_res.get("status") == "ok":
+                        mcu_info = McuInfo.from_ping(ping_res)
+                    else:
+                        raise RuntimeError(f"Nieprawidłowa odpowiedź PING: {ping_res}")
+                return mcu_info
+
             while True:
                 print("\n--- STM32 Crypto Benchmark ---")
                 print("1) Ping STM32")
@@ -177,11 +207,15 @@ def main() -> int:
                 if cmd_choice == "0":
                     break
                 elif cmd_choice == "1":
-                    print(client.ping())
+                    ping_res = client.ping()
+                    if ping_res.get("status") == "ok":
+                        mcu_info = McuInfo.from_ping(ping_res)
+                    print(ping_res)
                 elif cmd_choice == "2":
                     res = client.run_tests("ALL", on_log=print)
                     print("Wynik testów:", res)
                 elif cmd_choice == "3":
+                    info = ensure_mcu_info()
                     algo = (
                         input("Algorytm [AES128_GCM/AES256_GCM/CHACHA20_POLY1305]: ").strip().upper()
                         or "AES128_GCM"
@@ -204,7 +238,7 @@ def main() -> int:
 
                     res = client.run_bench(algo, mode, direction, sz, iters, on_log=print)
                     if res.get("status") == "ok":
-                        m = calc_metrics(res)
+                        m = calc_metrics(res, sysclk_hz=info.sysclk_hz)
                         ovh = res.get("ovh_cyc", 0)
                         med_cyc = res.get("med_cyc", res["avg_cyc"])
                         std_cyc = unscale_std_cyc(res)
@@ -214,11 +248,12 @@ def main() -> int:
                             f"OK: min/med/avg/max={res['min_cyc']}/{med_cyc}/{res['avg_cyc']}/{res['max_cyc']} cyc "
                             f"(std={std_cyc:.2f}, ovh={ovh}), "
                             f"{res['avg_us']} us (med={med_us}, std={std_us:.2f}), "
-                            f"{m.cpb:.2f} cyc/B, {m.throughput_kbs:.1f} KB/s"
+                            f"{m.cpb:.2f} cyc/B, {m.throughput_kbs:.1f} KiB/s"
                         )
                     else:
                         print("Błąd:", res)
                 elif cmd_choice == "4":
+                    info = ensure_mcu_info()
                     algo = (
                         input("Algorytm [AES128_GCM/AES256_GCM/CHACHA20_POLY1305]: ").strip().upper()
                         or "AES128_GCM"
@@ -226,12 +261,13 @@ def main() -> int:
                     params = prompt_sweep_params()
                     if params is not None:
                         direction, sizes, iters = params
-                        cli_run_sweep(client, algo, direction, iters, sizes)
+                        cli_run_sweep(client, algo, direction, iters, sizes, mcu_info=info)
                 elif cmd_choice == "5":
+                    info = ensure_mcu_info()
                     params = prompt_sweep_params()
                     if params is not None:
                         direction, sizes, iters = params
-                        cli_run_compare(client, direction, iters, sizes)
+                        cli_run_compare(client, direction, iters, sizes, mcu_info=info)
                 else:
                     print("Nieznana opcja.")
     except (RuntimeError, TimeoutError, ValueError, serial.SerialException) as exc:

@@ -144,7 +144,7 @@ class Stm32Client:
         on_log: LogCallback | None = None,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """Run on-target self-tests for ALL, KAT, EDGE, CHACHA, or CRC."""
+        """Run on-target self-tests for ALL, AES, EDGE, CHACHA, or CRC."""
         return self.send_command(
             f"TEST {scope.strip().upper()}",
             timeout_s=timeout_s,
