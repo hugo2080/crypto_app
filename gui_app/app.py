@@ -35,12 +35,14 @@ from crypto_core import (
     find_stlink_port,
     list_serial_ports,
     load_csv,
+    packet_from_mcu_response,
     run_matrix,
     save_csv,
     sweep_point_from_csv_row,
     unscale_std_cyc,
 )
 from gui_app.charts import BenchmarkChartPanel
+from gui_app.demo_view import CommunicationDemoTab
 from gui_app.theme import (
     ALGO_SHORT_LABEL,
     COLORS,
@@ -296,11 +298,13 @@ class CryptoBenchmarkApp(ctk.CTk):
         self._tab_bench = self._tabs.add("Benchmark")
         self._tab_charts = self._tabs.add("Wykresy")
         self._tab_tests = self._tabs.add("Testy MCU")
+        self._tab_comm = self._tabs.add("Komunikacja")
         self._tab_logs = self._tabs.add("Logi")
 
         self._build_bench_tab()
         self._build_charts_tab()
         self._build_tests_tab()
+        self._build_comm_tab()
         self._build_logs_tab()
 
     # --- Tab 1: Benchmark ---
@@ -757,7 +761,22 @@ class CryptoBenchmarkApp(ctk.CTk):
         self._test_textbox.grid(row=0, column=0, sticky="nsew", padx=10, pady=10)
         self._test_textbox.configure(state="disabled")
 
-    # --- Tab 4: Logs ---
+    # --- Tab 4: Communication Presentation (Alice -> UART -> Bob / Eve) ---
+    def _build_comm_tab(self) -> None:
+        self._tab_comm.grid_rowconfigure(0, weight=1)
+        self._tab_comm.grid_columnconfigure(0, weight=1)
+        self._demo_tab = CommunicationDemoTab(
+            self._tab_comm,
+            get_appearance_mode=lambda: self._appearance,
+            is_connected=lambda: self._client is not None and self._client.is_open,
+            is_busy=lambda: self._is_running,
+            get_sysclk_hz=lambda: self._mcu_info.sysclk_hz if self._mcu_info is not None else DEFAULT_SYSCLK_HZ,
+            request_stm32_packet=self._start_demo_packet,
+            on_log=self._append_log,
+        )
+        self._demo_tab.grid(row=0, column=0, sticky="nsew")
+
+    # --- Tab 5: Logs ---
     def _build_logs_tab(self) -> None:
         self._tab_logs.grid_rowconfigure(1, weight=1)
         self._tab_logs.grid_columnconfigure(0, weight=1)
@@ -903,6 +922,7 @@ class CryptoBenchmarkApp(ctk.CTk):
         self._apply_textbox_tags()
         self._refresh_table()
         self._chart_panel.render()
+        self._demo_tab.on_theme_changed()
         self._update_mcu_strip()
 
     def _apply_ttk_theme(self) -> None:
@@ -1140,6 +1160,7 @@ class CryptoBenchmarkApp(ctk.CTk):
             text_color="#FFFFFF",
             text_color_disabled=COLORS["success_disabled_text"],
         )
+        self._demo_tab.update_controls_state()
 
     def _update_mcu_strip(self) -> None:
         info = self._mcu_info
@@ -1263,12 +1284,14 @@ class CryptoBenchmarkApp(ctk.CTk):
         self._client = client
         self._mcu_info = None
         self._update_mcu_strip()
+        self._demo_tab.on_connection_changed(True)
         self._update_controls_state()
         self._append_log("ok", f"Otwarto port {selected.device} ({baud} bps, 8N1).")
         self._set_status(f"Połączono z {selected.device} — wykonywanie PING...")
         self._start_ping()
 
     def _disconnect(self) -> None:
+        self._demo_tab.stop_auto()
         if self._client is not None:
             port = self._client.port
             try:
@@ -1279,6 +1302,7 @@ class CryptoBenchmarkApp(ctk.CTk):
             self._append_log("app", f"Zamknięto port {port}.")
         self._mcu_info = None
         self._update_mcu_strip()
+        self._demo_tab.on_connection_changed(False)
         self._update_controls_state()
         self._set_status("Rozłączono.")
 
@@ -1399,6 +1423,15 @@ class CryptoBenchmarkApp(ctk.CTk):
         elif kind == "bench_status":
             self._progress_label.configure(text=payload)
             self._set_status(payload)
+        elif kind == "demo_ok":
+            pkt = payload
+            self._demo_tab.handle_wire_packet(pkt)
+            self._append_log(
+                "ok",
+                f"DEMO SEQ={pkt.seq} ({pkt.source}, {pkt.temp_c:.1f} °C, "
+                f"enc={int(pkt.encrypted)}, {pkt.algo} {pkt.mode}, fault={pkt.fault})",
+            )
+            self._set_status(f"Odebrano pakiet Vsense SEQ={pkt.seq} ({pkt.temp_c:.1f} °C).")
         elif kind == "cancelled":
             self._progress_label.configure(text=f"Anulowano: {payload}")
             self._append_log("warn", str(payload))
@@ -1474,6 +1507,36 @@ class CryptoBenchmarkApp(ctk.CTk):
             self._events.put(("test_done", res))
 
         self._launch_worker(f"Wykonywanie TEST {scope}...", task)
+
+    def _start_demo_packet(
+        self,
+        encrypted: bool,
+        algo: str,
+        mode: str,
+        fault: str,
+        key_hex: str,
+    ) -> None:
+        client = self._ensure_connected()
+        if client is None:
+            return
+
+        def task() -> None:
+            kind = "ENC" if encrypted else "PLAIN"
+            self._events.put(("log", ("cmd", f"→ DEMO {kind} {algo} {mode} {fault}")))
+            res = client.run_demo(
+                encrypted=encrypted,
+                algo=algo,
+                mode=mode,
+                fault=fault,
+                key_hex=key_hex or None,
+                timeout_s=5.0,
+                on_log=lambda line: self._events.put(("log", ("mcu", line))),
+                cancel_event=self._cancel_event,
+            )
+            pkt = packet_from_mcu_response(res)
+            self._events.put(("demo_ok", pkt))
+
+        self._launch_worker("Odczyt Vsense z STM32...", task)
 
     def _validate_bench_inputs(
         self,
@@ -1937,6 +2000,7 @@ class CryptoBenchmarkApp(ctk.CTk):
     # ------------------------------------------------------------------
     def _on_close(self) -> None:
         self._closing = True
+        self._demo_tab.stop_auto()
         if self._poll_job is not None:
             try:
                 self.after_cancel(self._poll_job)

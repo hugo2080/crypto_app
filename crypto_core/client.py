@@ -176,3 +176,26 @@ class Stm32Client:
             on_log=on_log,
             cancel_event=cancel_event,
         )
+
+    def run_demo(
+        self,
+        encrypted: bool,
+        algo: str,
+        mode: str,
+        fault: str = "NONE",
+        key_hex: str | None = None,
+        timeout_s: float = 5.0,
+        on_log: LogCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Request one Vsense telemetry packet from STM32 (Alice) over UART."""
+        msg_type = "ENC" if encrypted else "PLAIN"
+        cmd = f"DEMO {msg_type} {algo} {mode} {fault}"
+        if key_hex:
+            cmd += f" {key_hex}"
+        return self.send_command(
+            cmd,
+            timeout_s=timeout_s,
+            on_log=on_log,
+            cancel_event=cancel_event,
+        )
